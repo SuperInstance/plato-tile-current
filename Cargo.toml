@@ -1,0 +1,5 @@
+[package]
+name = "plato-tile-current"
+version = "0.1.0"
+edition = "2021"
+description = "CurrentLayer adapter — tile export, import, and fleet transport"
