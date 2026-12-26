@@ -7,6 +7,7 @@
 //! Sprint 3 Task S3-3: tile transport across the fleet.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // ── Current Trait ─────────────────────────────────────────
 
@@ -45,7 +46,9 @@ impl DeployTier {
             _ => DeployTier::HumanGated,
         }
     }
-    pub fn to_byte(self) -> u8 { self as u8 }
+    pub fn to_byte(self) -> u8 {
+        self as u8
+    }
     pub fn name(self) -> &'static str {
         match self {
             DeployTier::Live => "live",
@@ -75,13 +78,25 @@ pub struct RejectedTile {
 
 /// Handles tile export/import across the fleet current.
 /// Hand-rolled line protocol (no serde, cargo 1.75 compatible).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CurrentAdapter {
     tiles: HashMap<String, TransportTile>,
     max_transport: usize, // max bytes per export
     imported_count: u64,
-    exported_count: u64,
+    exported_count: AtomicU64,
     rejected_count: u64,
+}
+
+impl Clone for CurrentAdapter {
+    fn clone(&self) -> Self {
+        Self {
+            tiles: self.tiles.clone(),
+            max_transport: self.max_transport,
+            imported_count: self.imported_count,
+            exported_count: AtomicU64::new(self.exported_count.load(Ordering::Relaxed)),
+            rejected_count: self.rejected_count,
+        }
+    }
 }
 
 impl CurrentAdapter {
@@ -90,7 +105,7 @@ impl CurrentAdapter {
             tiles: HashMap::new(),
             max_transport: 1024 * 1024, // 1MB default
             imported_count: 0,
-            exported_count: 0,
+            exported_count: AtomicU64::new(0),
             rejected_count: 0,
         }
     }
@@ -116,109 +131,129 @@ impl CurrentAdapter {
     }
 
     /// Tile count
-    pub fn tile_count(&self) -> usize { self.tiles.len() }
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
 
-    /// Export tiles matching IDs, returns serialized payload
+    /// Export tiles matching IDs, returns serialized payload.
+    ///
+    /// The payload is at most `transport_capacity` bytes. Ids that are unknown,
+    /// or whose tile no longer fits, are listed in `missing_ids`.
     pub fn export_tiles(&self, ids: &[&str]) -> ExportResult {
-        let mut lines = Vec::new();
+        // Room for the longest header.
+        let header_room = format!("{HEADER}{}|{}", ids.len(), ids.len()).len();
+        let mut body = String::new();
         let mut exported = 0;
         let mut missing = Vec::new();
 
         for id in ids {
-            if let Some(tile) = self.tiles.get(*id) {
-                let line = format!("TILE	{}	{}	{}	{}	{}	{}",
-                    tile.id,
-                    tile.content,
-                    tile.source,
+            let line = self.tiles.get(*id).map(|tile| {
+                format!(
+                    "\nTILE\t{}\t{}\t{}\t{}\t{}\t{}",
+                    escape(&tile.id),
+                    escape(&tile.content),
+                    escape(&tile.source),
                     tile.weight,
                     tile.tier.to_byte(),
                     tile.created_at
-                );
-                lines.push(line);
-                exported += 1;
-            } else {
-                missing.push(id.to_string());
+                )
+            });
+            match line {
+                Some(line) if header_room + body.len() + line.len() <= self.max_transport => {
+                    body.push_str(&line);
+                    exported += 1;
+                }
+                _ => missing.push(id.to_string()),
             }
         }
-
-        let header = format!("PLATO_CURRENT|{}|{}", exported, lines.len());
-        let mut payload = header;
-        for line in &lines {
-            payload.push('\n');
-            payload.push_str(line);
-        }
+        self.exported_count
+            .fetch_add(exported as u64, Ordering::Relaxed);
 
         ExportResult {
-            payload: payload.into_bytes(),
+            payload: format!("{HEADER}{exported}|{exported}{body}").into_bytes(),
             tiles_exported: exported,
             missing_ids: missing,
         }
     }
 
-    /// Import tiles from serialized payload
+    /// Import tiles from serialized payload.
+    ///
+    /// Bad lines, and tiles missing from what a header announces, are listed in
+    /// `rejected`. A tile cannot replace a stored one with a stricter tier.
     pub fn import_tiles(&mut self, data: &[u8]) -> ImportResult {
-        let text = match String::from_utf8(data.to_vec()) {
+        let text = match std::str::from_utf8(data) {
             Ok(t) => t,
-            Err(_) => return ImportResult {
-                imported: Vec::new(),
-                rejected: vec![RejectedTile { reason: "invalid utf8".to_string(), raw_line: String::new() }],
-                total_bytes: data.len(),
-                chunks_processed: 0,
-            },
+            Err(_) => {
+                return ImportResult {
+                    imported: Vec::new(),
+                    rejected: vec![RejectedTile {
+                        reason: "invalid utf8".to_string(),
+                        raw_line: String::new(),
+                    }],
+                    total_bytes: data.len(),
+                    chunks_processed: 0,
+                }
+            }
         };
 
         let mut imported = Vec::new();
         let mut rejected = Vec::new();
         let mut chunks = 0;
+        // Set by the header: whether fields are escaped, and lines still due.
+        let mut escaped = false;
+        let mut due: u64 = 0;
+        let short = |due: u64| RejectedTile {
+            reason: format!("payload is short of {due} announced tiles"),
+            raw_line: String::new(),
+        };
 
-        for line in text.lines() {
-            if line.starts_with("PLATO_CURRENT|") {
+        for line in text.split('\n').filter(|l| !l.is_empty()) {
+            let header = line
+                .strip_prefix(HEADER)
+                .map(|rest| (true, rest))
+                .or_else(|| line.strip_prefix(OLD_HEADER).map(|rest| (false, rest)));
+            if let Some((new_format, counts)) = header {
+                if due > 0 {
+                    rejected.push(short(due));
+                }
+                escaped = new_format;
+                due = 0;
+                match counts.split('|').next().and_then(|n| n.parse().ok()) {
+                    Some(n) => due = n,
+                    None => rejected.push(RejectedTile {
+                        reason: "bad header".to_string(),
+                        raw_line: line.to_string(),
+                    }),
+                }
                 chunks += 1;
                 continue;
             }
-            if !line.starts_with("TILE\t") {
-                rejected.push(RejectedTile {
-                    reason: "missing TILE prefix".to_string(),
-                    raw_line: line.to_string(),
+            due = due.saturating_sub(1);
+            let parsed =
+                parse_line(line, escaped).and_then(|tile| match self.tiles.get(&tile.id) {
+                    Some(old) if tile.tier.to_byte() < old.tier.to_byte() => Err(format!(
+                        "would move a {} tile to {}",
+                        old.tier.name(),
+                        tile.tier.name()
+                    )),
+                    _ => Ok(tile),
                 });
-                self.rejected_count += 1;
-                continue;
-            }
-
-            let parts: Vec<&str> = line.splitn(7, '\t').collect();
-            if parts.len() < 6 {
-                rejected.push(RejectedTile {
-                    reason: format!("expected 6 fields, got {}", parts.len()),
+            match parsed {
+                Ok(tile) => {
+                    self.tiles.insert(tile.id.clone(), tile.clone());
+                    imported.push(tile);
+                    self.imported_count += 1;
+                }
+                Err(reason) => rejected.push(RejectedTile {
+                    reason,
                     raw_line: line.to_string(),
-                });
-                self.rejected_count += 1;
-                continue;
+                }),
             }
-
-            let tile = TransportTile {
-                id: parts[1].to_string(),
-                content: parts[2].to_string(),
-                source: parts[3].to_string(),
-                weight: parts[4].parse().unwrap_or(0.0),
-                tier: DeployTier::from_byte(parts[5].parse().unwrap_or(2)),
-                created_at: parts.get(6).and_then(|s| s.parse().ok()).unwrap_or(0),
-            };
-
-            // Validate
-            if tile.id.is_empty() {
-                rejected.push(RejectedTile {
-                    reason: "empty tile id".to_string(),
-                    raw_line: line.to_string(),
-                });
-                self.rejected_count += 1;
-                continue;
-            }
-
-            let id = tile.id.clone();
-            self.tiles.insert(id, tile.clone());
-            imported.push(tile);
-            self.imported_count += 1;
         }
+        if due > 0 {
+            rejected.push(short(due));
+        }
+        self.rejected_count += rejected.len() as u64;
 
         ImportResult {
             imported,
@@ -239,7 +274,7 @@ impl CurrentAdapter {
         CurrentStats {
             tile_count: self.tiles.len(),
             imported_count: self.imported_count,
-            exported_count: self.exported_count,
+            exported_count: self.exported_count.load(Ordering::Relaxed),
             rejected_count: self.rejected_count,
             max_transport: self.max_transport,
         }
@@ -263,7 +298,9 @@ pub struct CurrentStats {
 }
 
 impl Default for CurrentAdapter {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CurrentLayer for CurrentAdapter {
@@ -281,10 +318,84 @@ impl CurrentLayer for CurrentAdapter {
     }
 }
 
-// ── Escaping ──────────────────────────────────────────────
-// Tab-delimited protocol — no escaping needed. Pipes, backslashes,
-// and newlines in content are preserved as-is (content cannot span lines).
+// ── Wire format ───────────────────────────────────────────
+// Fields are separated by tabs. In the current format a backslash, tab, line
+// feed or carriage return inside a field is written as \\ \t \n \r.
 
+const HEADER: &str = "PLATO_CURRENT2|";
+/// Payloads from 0.1: fields are not escaped.
+const OLD_HEADER: &str = "PLATO_CURRENT|";
+
+fn escape(field: &str) -> String {
+    field
+        .replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn unescape(field: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut chars = field.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next() {
+            Some('\\') => '\\',
+            Some('t') => '\t',
+            Some('n') => '\n',
+            Some('r') => '\r',
+            _ => return Err("bad escape".to_string()),
+        });
+    }
+    Ok(out)
+}
+
+fn parse_line(line: &str, escaped: bool) -> Result<TransportTile, String> {
+    let parts: Vec<&str> = line.split('\t').collect();
+    if parts[0] != "TILE" {
+        return Err("missing TILE prefix".to_string());
+    }
+    if !(6..=7).contains(&parts.len()) {
+        return Err(format!("expected 6 fields or 7, got {}", parts.len()));
+    }
+    let text = |i: usize| {
+        if escaped {
+            unescape(parts[i])
+        } else {
+            Ok(parts[i].to_string())
+        }
+    };
+    let weight = parts[4]
+        .parse::<f32>()
+        .ok()
+        .filter(|w| w.is_finite())
+        .ok_or("weight is not a finite number")?;
+    let tier = match parts[5] {
+        "0" => DeployTier::Live,
+        "1" => DeployTier::Monitored,
+        "2" => DeployTier::HumanGated,
+        _ => return Err("unknown tier".to_string()),
+    };
+    let created_at = match parts.get(6) {
+        Some(s) => s.parse().map_err(|_| "bad creation time")?,
+        None => 0,
+    };
+    let id = text(1)?;
+    if id.is_empty() {
+        return Err("empty tile id".to_string());
+    }
+    Ok(TransportTile {
+        id,
+        content: text(2)?,
+        source: text(3)?,
+        weight,
+        tier,
+        created_at,
+    })
+}
 
 // ── Tests ────────────────────────────────────────────────
 
