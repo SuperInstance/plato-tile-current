@@ -45,7 +45,9 @@ impl DeployTier {
             _ => DeployTier::HumanGated,
         }
     }
-    pub fn to_byte(self) -> u8 { self as u8 }
+    pub fn to_byte(self) -> u8 {
+        self as u8
+    }
     pub fn name(self) -> &'static str {
         match self {
             DeployTier::Live => "live",
@@ -116,7 +118,9 @@ impl CurrentAdapter {
     }
 
     /// Tile count
-    pub fn tile_count(&self) -> usize { self.tiles.len() }
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
 
     /// Export tiles matching IDs, returns serialized payload
     pub fn export_tiles(&self, ids: &[&str]) -> ExportResult {
@@ -126,7 +130,8 @@ impl CurrentAdapter {
 
         for id in ids {
             if let Some(tile) = self.tiles.get(*id) {
-                let line = format!("TILE	{}	{}	{}	{}	{}	{}",
+                let line = format!(
+                    "TILE	{}	{}	{}	{}	{}	{}",
                     tile.id,
                     tile.content,
                     tile.source,
@@ -159,12 +164,17 @@ impl CurrentAdapter {
     pub fn import_tiles(&mut self, data: &[u8]) -> ImportResult {
         let text = match String::from_utf8(data.to_vec()) {
             Ok(t) => t,
-            Err(_) => return ImportResult {
-                imported: Vec::new(),
-                rejected: vec![RejectedTile { reason: "invalid utf8".to_string(), raw_line: String::new() }],
-                total_bytes: data.len(),
-                chunks_processed: 0,
-            },
+            Err(_) => {
+                return ImportResult {
+                    imported: Vec::new(),
+                    rejected: vec![RejectedTile {
+                        reason: "invalid utf8".to_string(),
+                        raw_line: String::new(),
+                    }],
+                    total_bytes: data.len(),
+                    chunks_processed: 0,
+                }
+            }
         };
 
         let mut imported = Vec::new();
@@ -263,7 +273,9 @@ pub struct CurrentStats {
 }
 
 impl Default for CurrentAdapter {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CurrentLayer for CurrentAdapter {
@@ -284,7 +296,6 @@ impl CurrentLayer for CurrentAdapter {
 // ── Escaping ──────────────────────────────────────────────
 // Tab-delimited protocol — no escaping needed. Pipes, backslashes,
 // and newlines in content are preserved as-is (content cannot span lines).
-
 
 // ── Tests ────────────────────────────────────────────────
 
